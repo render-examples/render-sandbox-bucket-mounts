@@ -15,7 +15,7 @@
     "check": "biome check . && tsc --noEmit"
   },
   "dependencies": {
-    "@renderinc/sdk": "1.2.0"
+    "@renderinc/sdk": "1.11.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.15",

@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import test, { type TestContext } from "node:test";
-import type { SandboxExecEvent } from "@renderinc/sdk/experimental";
+import type {
+  SandboxExecEvent,
+  SandboxExecPromise,
+  SandboxExecResult,
+} from "@renderinc/sdk";
 import type { Bucket } from "../src/config.js";
 import { demo, run, type Sandboxes } from "../src/example.js";
 import { stopProcess } from "../src/sandbox/mount-buckets.mjs";
@@ -11,9 +15,10 @@ const sandbox: Awaited<ReturnType<Sandboxes["create"]>> = {
   id: "sandbox-test",
   status: "running",
   plan: "starter",
-  networkPolicy: { default: "allow-all" },
+  networkPolicy: { type: "allow-all", rules: [] },
   region: "oregon",
   timeoutSeconds: 900,
+  idleTimeoutSeconds: 900,
   createdAt: "2026-01-01T00:00:00Z",
 };
 const bucket: Bucket = {
@@ -26,19 +31,26 @@ const bucket: Bucket = {
   sessionToken: "sample-aws-session",
 };
 
-async function* events(...items: SandboxExecEvent[]): AsyncGenerator<SandboxExecEvent> {
+async function* stream(items: SandboxExecEvent[]): AsyncGenerator<SandboxExecEvent> {
   yield* items;
+}
+
+// A stand-in for the SDK's `exec` return value: an awaitable event stream with `result()`.
+function events(...items: SandboxExecEvent[]): SandboxExecPromise {
+  const unused = async (): Promise<SandboxExecResult> => {
+    throw new Error("Not used by these tests.");
+  };
+  const execution = Object.assign(stream(items), { result: unused });
+  return Object.assign(Promise.resolve(execution), { result: unused });
 }
 
 function client(t: TestContext) {
   t.mock.method(console, "log", () => {});
   return {
     create: t.mock.fn<Sandboxes["create"]>(async () => sandbox),
-    get: t.mock.fn<Sandboxes["get"]>(async () => sandbox),
+    waitUntilRunning: t.mock.fn<Sandboxes["waitUntilRunning"]>(async () => sandbox),
     terminate: t.mock.fn<Sandboxes["terminate"]>(async () => {}),
-    exec: t.mock.fn<Sandboxes["exec"]>(async () =>
-      events({ type: "exit", exit_code: 0 }),
-    ),
+    exec: t.mock.fn<Sandboxes["exec"]>(() => events({ type: "exit", exit_code: 0 })),
     upload: t.mock.fn<Sandboxes["upload"]>(async () => {}),
   };
 }
@@ -50,7 +62,10 @@ test("the runner uploads the standalone script and selected credentials, then te
   assert.deepEqual(api.create.mock.calls[0].arguments, [
     {
       timeoutSeconds: 900,
-      networkPolicy: { default: "allow-all" },
+      networkPolicy: {
+        type: "allow-list",
+        rules: [{ domain: "deb.debian.org" }, { domain: "s3.us-west-2.amazonaws.com" }],
+      },
     },
   ]);
   const uploads = api.upload.mock.calls;
@@ -83,10 +98,9 @@ for (const stage of [
   test(`a failure during ${stage} still terminates the sandbox`, async (t) => {
     const api = client(t);
     if (stage === "readiness") {
-      api.create.mock.mockImplementation(async () => ({
-        ...sandbox,
-        status: "errored",
-      }));
+      api.waitUntilRunning.mock.mockImplementation(async () => {
+        throw new Error("Sandbox errored");
+      });
     } else if (stage === "upload") {
       api.upload.mock.mockImplementation(async () => {
         throw new Error("Upload failed");
@@ -94,7 +108,7 @@ for (const stage of [
     } else {
       const failedCall = { preflight: 0, installation: 1, workload: 2 }[stage];
       api.exec.mock.mockImplementationOnce(
-        async () => events({ type: "exit", exit_code: 7 }),
+        () => events({ type: "exit", exit_code: 7 }),
         failedCall,
       );
     }
@@ -132,7 +146,7 @@ test("an abort during creation still terminates the returned sandbox", async (t)
 
 test("a command without a terminal status fails", async (t) => {
   const api = client(t);
-  api.exec.mock.mockImplementation(async () => events());
+  api.exec.mock.mockImplementation(() => events());
   await assert.rejects(run(api, sandbox.id, "true"), /without an exit status/);
 });
 
@@ -140,7 +154,7 @@ test("command output keeps stdout and stderr separate", async (t) => {
   const api = client(t);
   const stdout = t.mock.method(process.stdout, "write", () => true);
   const stderr = t.mock.method(process.stderr, "write", () => true);
-  api.exec.mock.mockImplementation(async () =>
+  api.exec.mock.mockImplementation(() =>
     events(
       { type: "output", stream: "stdout", data: "result" },
       { type: "output", stream: "stderr", data: "warning" },

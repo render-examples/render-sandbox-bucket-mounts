@@ -35,12 +35,20 @@ package manager. Both use the same environment variables, mount paths, and flags
 - A private S3 bucket, a private R2 bucket, or both.
 - A Sandbox guest kernel with FUSE support and `/dev/fuse`.
 
-Each example installs its runtime, `s3fs`, and FUSE tools in the sandbox. It checks
-kernel support first. The sandbox must be able to reach Debian package servers
-and the selected storage endpoints. You do not need FUSE on your own computer.
+Each example installs `s3fs` and the FUSE tools in the sandbox and checks kernel
+support first. The default Sandbox image already includes Python and Node.js. You
+do not need FUSE on your own computer.
 
-Sandboxes is in early access. See the [Render guide](https://render.com/docs/sandboxes)
-for access requirements and current limits. Both examples pin Render SDK 1.2.0.
+Sandboxes is in public beta. See the [Render guide](https://render.com/docs/sandboxes)
+for current limits. Both examples pin Render SDK 1.11.0.
+
+### FUSE support
+
+The Sandbox documentation does not mention FUSE. In practice, the default image
+runs on a guest kernel that has FUSE enabled, and commands run as `root`, so
+`s3fs` can mount without extra setup. Both examples check for `/dev/fuse` before
+they install anything. Treat FUSE as undocumented behavior that can change during
+the beta.
 
 ## Run an example
 
@@ -160,9 +168,24 @@ Dashboard or use the SDK's `sandboxes.terminate` method with `RENDER_API_KEY` an
   root access from reading mount-process credentials. Run trusted workloads in
   this example and use credentials scoped to the data they may access. A
   read-only mount also needs read-only IAM or R2 permissions to limit API access.
-- The runner enables outbound network access for package installation and
-  storage requests. For a production workload, use an outbound allow-list that
-  includes the required package and storage hosts.
+- Each sandbox uses an outbound [allow-list](https://render.com/docs/sandboxes-creating#network-policy)
+  for `deb.debian.org` (to install `s3fs`) and the configured storage endpoint
+  hosts, such as `s3.us-west-2.amazonaws.com`. The policy applies to outbound
+  HTTPS. Use exact hostnames for bucket endpoints wherever possible; wildcard
+  rules allow matching subdomains. The allow-list does not restrict requests
+  to a particular bucket or prefix on a shared endpoint. Scope access with
+  AWS IAM or R2 credentials.
+- The default image's APT sources use HTTP, so the runner switches them to
+  HTTPS before `apt-get update`. To omit `deb.debian.org`, preinstall `s3fs`
+  and FUSE tools in a
+  [custom image](https://render.com/docs/sandboxes-creating#providing-a-custom-image)
+  or snapshot and remove the package-install step from the runner.
+- Render's [credential brokering](https://render.com/docs/sandboxes#beta-limitations)
+  can't sign `s3fs` requests: `s3fs` computes a SigV4 signature for each request.
+  Use short-lived credentials scoped to the required bucket or prefix: an AWS
+  STS role session for S3 or
+  [R2 temporary credentials](https://developers.cloudflare.com/r2/api/s3/temporary-credentials/)
+  for R2.
 - A bucket mount has object-storage semantics. Renames are not atomic, multiple
   writers do not share file locks, and directory operations can require many
   requests. Use it for artifacts and file processing. Use a local filesystem for
@@ -186,6 +209,7 @@ Dashboard or use the SDK's `sandboxes.terminate` method with `RENDER_API_KEY` an
 | --- | --- |
 | Sandboxes are unavailable | Confirm that the workspace has Sandbox access and that `RENDER_WORKSPACE_ID` is correct. |
 | FUSE check fails | Use a Sandbox guest kernel with FUSE enabled and `/dev/fuse`. Installing `s3fs` alone cannot add kernel support. |
+| `apt-get update` fails | Check that `deb.debian.org` is in the allow-list. The default image's HTTP apt sources are blocked, so the runner rewrites them to HTTPS. |
 | S3 returns 403 | Check the bucket region, identity policy, bucket policy, session-token expiry, and any KMS key policy. An explicit deny can override an allow. |
 | R2 rejects authentication | Use the R2 S3 key pair, the bucket's exact S3 API endpoint, and a token scoped to that bucket. |
 | A write fails | Set `--write-demo` and grant write permission. The supplied S3 write policy permits only the sample's object prefix. |

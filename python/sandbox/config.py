@@ -68,3 +68,9 @@ def read_buckets(provider: str, env: Mapping[str, str]) -> list[Bucket]:
             raise ValueError(f"The {selected} endpoint must be an HTTPS origin.")
         buckets.append(bucket)
     return buckets
+
+
+def egress_domains(buckets: list[Bucket]) -> list[str]:
+    """Hosts the sandbox may reach: the Debian mirror and each bucket endpoint."""
+    hosts = {urlsplit(bucket.endpoint).hostname for bucket in buckets}
+    return ["deb.debian.org", *sorted(host for host in hosts if host)]

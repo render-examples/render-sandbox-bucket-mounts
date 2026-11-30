@@ -4,10 +4,10 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from render.experimental.sandbox import SandboxExecExit, SandboxExecOutput
+from render.sandbox import SandboxExecExit, SandboxExecOutput
 
 import example
-from sandbox.config import read_buckets
+from sandbox.config import egress_domains, read_buckets
 
 S3_ENV = {
     "S3_BUCKET": "private-example",
@@ -61,6 +61,19 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(endpoint=endpoint):
                 with self.assertRaisesRegex(ValueError, "HTTPS origin"):
                     read_buckets("r2", R2_ENV | {"R2_ENDPOINT_URL": endpoint})
+
+
+class EgressTests(unittest.TestCase):
+    def test_allows_only_the_debian_mirror_and_selected_endpoints(self):
+        buckets = read_buckets("both", S3_ENV | R2_ENV)
+        self.assertEqual(
+            egress_domains(buckets),
+            [
+                "deb.debian.org",
+                "example.eu.r2.cloudflarestorage.com",
+                "s3.us-west-2.amazonaws.com",
+            ],
+        )
 
 
 class LifecycleTests(unittest.TestCase):
@@ -122,10 +135,16 @@ class LifecycleTests(unittest.TestCase):
             )
         self.assertNotIn("keep-this-local", copied_config[0])
         self.assertNotIn("env", self.sandboxes.create.call_args.kwargs)
+        policy = self.sandboxes.create.call_args.kwargs["network_policy"]
+        self.assertEqual(policy.type, "allow-list")
+        self.assertEqual(
+            [rule.domain for rule in policy.rules],
+            ["deb.debian.org", "s3.us-west-2.amazonaws.com"],
+        )
         self.sandboxes.terminate.assert_called_once_with("sbx-example")
 
     def test_terminates_when_sandbox_start_fails(self):
-        self.sandboxes.create.return_value.status = "errored"
+        self.sandboxes.wait_until_running.side_effect = RuntimeError("errored")
         with redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "errored"):
                 example.demo(self.sandboxes, read_buckets("s3", S3_ENV))

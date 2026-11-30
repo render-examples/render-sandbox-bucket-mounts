@@ -7,17 +7,26 @@ import shlex
 import signal
 import sys
 import tempfile
-import time
 from dataclasses import asdict
 from pathlib import Path
 
 from render import Render
-from render.experimental.sandbox import SandboxExecExit, SandboxExecOutput
+from render.sandbox import (
+    EgressRule,
+    NetworkPolicy,
+    SandboxExecExit,
+    SandboxExecOutput,
+)
 
-from sandbox.config import read_buckets, required
+from sandbox.config import egress_domains, read_buckets, required
 
 REMOTE_DIR = "/tmp/render-bucket-example"
 SANDBOX_LIFETIME_SECONDS = 900
+# The egress allow-list is HTTPS-only, and Debian's default apt sources use HTTP.
+APT_SOURCES = (
+    "deb https://deb.debian.org/debian bookworm main\n"
+    "deb https://deb.debian.org/debian-security bookworm-security main"
+)
 
 
 def run(sandboxes, sandbox_id: str, command: str) -> None:
@@ -34,25 +43,17 @@ def run(sandboxes, sandbox_id: str, command: str) -> None:
         raise RuntimeError(f"The sandbox command failed with exit code {exit_code}.")
 
 
-def wait_until_running(sandboxes, sandbox) -> None:
-    deadline = time.monotonic() + 180
-    while sandbox.status != "running":
-        if sandbox.status != "creating":
-            raise RuntimeError(f"The sandbox entered status {sandbox.status}.")
-        if time.monotonic() >= deadline:
-            raise TimeoutError("The sandbox did not start within 180 seconds.")
-        time.sleep(3)
-        sandbox = sandboxes.from_id(sandbox.id)
-
-
 def demo(sandboxes, buckets, *, write_demo=False, command=None) -> None:
     sandbox = sandboxes.create(
         timeout_seconds=SANDBOX_LIFETIME_SECONDS,
-        network_policy="allow-all",
+        network_policy=NetworkPolicy(
+            type="allow-list",
+            rules=[EgressRule(domain=domain) for domain in egress_domains(buckets)],
+        ),
     )
     try:
         print(f"Created {sandbox.id}. Maximum lifetime: 15 minutes.", flush=True)
-        wait_until_running(sandboxes, sandbox)
+        sandboxes.wait_until_running(sandbox.id, timeout_seconds=180)
         run(
             sandboxes,
             sandbox.id,
@@ -63,9 +64,11 @@ def demo(sandboxes, buckets, *, write_demo=False, command=None) -> None:
         run(
             sandboxes,
             sandbox.id,
-            "set -eu; apt-get update -qq; "
+            "set -eu; rm -f /etc/apt/sources.list.d/*; "
+            f"printf '%s\\n' {shlex.quote(APT_SOURCES)} > /etc/apt/sources.list; "
+            "apt-get update -qq; "
             "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
-            "--no-install-recommends python3 s3fs fuse ca-certificates util-linux; "
+            "--no-install-recommends s3fs fuse; "
             f"install -d -m 700 {REMOTE_DIR}",
         )
         source = Path(__file__).resolve().parent / "sandbox"
@@ -105,7 +108,7 @@ def main() -> None:
         buckets = read_buckets(args.provider, os.environ)
         render = Render(owner_id=owner_id)
         demo(
-            render.experimental.sandboxes,
+            render.sandboxes,
             buckets,
             write_demo=args.write_demo,
             command=args.command,

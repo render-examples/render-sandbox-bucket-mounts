@@ -1,22 +1,25 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Render } from "@renderinc/sdk";
-import { type Bucket, readBuckets, required } from "./config.js";
+import { type Bucket, egressDomains, readBuckets, required } from "./config.js";
 
 export type Sandboxes = Pick<
-  Render["experimental"]["sandboxes"],
-  "create" | "get" | "terminate" | "exec" | "upload"
+  Render["sandboxes"],
+  "create" | "waitUntilRunning" | "terminate" | "exec" | "upload"
 >;
-type Sandbox = Awaited<ReturnType<Sandboxes["create"]>>;
 export interface Options {
   writeDemo?: boolean;
   command?: string;
 }
 
 const REMOTE_DIR = "/tmp/render-bucket-example";
+// The egress allow-list is HTTPS-only, and Debian's default apt sources use HTTP.
+const APT_SOURCES = [
+  "deb https://deb.debian.org/debian bookworm main",
+  "deb https://deb.debian.org/debian-security bookworm-security main",
+].join("\n");
 
 export async function run(
   sandboxes: Sandboxes,
@@ -42,26 +45,6 @@ export async function run(
   }
 }
 
-async function waitUntilRunning(
-  sandboxes: Sandboxes,
-  initial: Sandbox,
-  signal?: AbortSignal,
-): Promise<void> {
-  let sandbox = initial;
-  const deadline = Date.now() + 180_000;
-  while (sandbox.status !== "running") {
-    signal?.throwIfAborted();
-    if (sandbox.status !== "creating") {
-      throw new Error(`The sandbox entered status ${sandbox.status}.`);
-    }
-    if (Date.now() >= deadline) {
-      throw new Error("The sandbox did not start within 180 seconds.");
-    }
-    await delay(3000, undefined, { signal });
-    sandbox = await sandboxes.get(sandbox.id);
-  }
-}
-
 export async function demo(
   sandboxes: Sandboxes,
   buckets: Bucket[],
@@ -71,12 +54,15 @@ export async function demo(
   signal?.throwIfAborted();
   const sandbox = await sandboxes.create({
     timeoutSeconds: 900,
-    networkPolicy: { default: "allow-all" },
+    networkPolicy: {
+      type: "allow-list",
+      rules: egressDomains(buckets).map((domain) => ({ domain })),
+    },
   });
   try {
     console.log(`Created ${sandbox.id}. Maximum lifetime: 15 minutes.`);
     signal?.throwIfAborted();
-    await waitUntilRunning(sandboxes, sandbox, signal);
+    await sandboxes.waitUntilRunning(sandbox.id, { timeoutMs: 180_000, signal });
     await run(
       sandboxes,
       sandbox.id,
@@ -87,9 +73,11 @@ export async function demo(
     await run(
       sandboxes,
       sandbox.id,
-      "set -eu; apt-get update -qq; " +
+      "set -eu; rm -f /etc/apt/sources.list.d/*; " +
+        `printf '%s\\n' '${APT_SOURCES}' > /etc/apt/sources.list; ` +
+        "apt-get update -qq; " +
         "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq " +
-        "--no-install-recommends nodejs s3fs fuse ca-certificates util-linux; " +
+        "--no-install-recommends s3fs fuse; " +
         `install -d -m 700 ${REMOTE_DIR}`,
       signal,
     );
@@ -158,7 +146,7 @@ async function main(): Promise<void> {
     const buckets = readBuckets(positionals[0] ?? "both", process.env);
     const render = new Render({ ownerId });
     await demo(
-      render.experimental.sandboxes,
+      render.sandboxes,
       buckets,
       { writeDemo: values["write-demo"], command: values.command },
       controller.signal,

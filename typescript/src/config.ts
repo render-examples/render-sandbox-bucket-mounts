@@ -74,3 +74,9 @@ export function readBuckets(provider: string, env: NodeJS.ProcessEnv): Bucket[] 
     return bucket;
   });
 }
+
+/** Hosts the sandbox may reach: the Debian mirror and each bucket endpoint. */
+export function egressDomains(buckets: Bucket[]): string[] {
+  const hosts = new Set(buckets.map((bucket) => new URL(bucket.endpoint).hostname));
+  return ["deb.debian.org", ...[...hosts].sort()];
+}
